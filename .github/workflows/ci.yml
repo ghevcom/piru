@@ -288,7 +288,6 @@ jobs:
               f.write("PIRU_VALIDATION_UDID="+chosen["udid"]+"\n")
               f.write("PIRU_VALIDATION_DESTINATION=platform=iOS Simulator,id="+chosen["udid"]+"\n")
           print(chosen["name"],chosen["udid"])
-          subprocess.run(["xcrun","simctl","boot",chosen["udid"]],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
           SIM
       - name: Restore the exact-source native build
         continue-on-error: true
@@ -322,9 +321,11 @@ jobs:
         with:
           path: ${{ runner.temp }}/DerivedData
           key: alcohol-native-468add25612dfc481d5ffe1f95ab33f5ce9b2f7c-${{ runner.arch }}-${{ env.PIRU_XCODE_BUILD }}
-      - name: Wait for the simulator after compilation
-        timeout-minutes: 10
-        run: xcrun simctl bootstatus "$PIRU_VALIDATION_UDID" -b
+      - name: Boot the simulator after compilation
+        timeout-minutes: 15
+        run: |
+          xcrun simctl boot "$PIRU_VALIDATION_UDID" >/dev/null 2>&1 || true
+          xcrun simctl bootstatus "$PIRU_VALIDATION_UDID" -b
       - name: Test the app with the repository's bounded runner
         timeout-minutes: 15
         run: |
@@ -352,13 +353,13 @@ jobs:
         if: failure() || cancelled()
         run: tail -80 "$RUNNER_TEMP/test.log" 2>/dev/null || echo "no test log"
 
-      - name: Capture the journal and estimated BAC on the simulator
-        timeout-minutes: 10
+      - name: Capture the curves and both BAC readouts on the simulator
+        timeout-minutes: 15
         run: |
           python3 pipeline/screenshots.py --no-build \
             --app "$RUNNER_TEMP/DerivedData/Build/Products/Debug-iphonesimulator/Piru.app" \
             --udid "$PIRU_VALIDATION_UDID" --persona crowdedSession \
-            --screens journal,chart-modeled-levels --skins none --locales en,zh-Hans \
+            --screens chart-journal-timeline-curves,chart-session,chart-modeled-levels --skins none --locales en,zh-Hans \
             --clock "$(date +%H:%M)" --out "$RUNNER_TEMP/alcohol-ui"
       - name: Preserve build, test and simulator evidence
         if: always()
