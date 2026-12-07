@@ -271,6 +271,7 @@ jobs:
       - name: Select latest Xcode
         run: sudo xcode-select -s "$(ls -d /Applications/Xcode*.app | sort -V | tail -1)"
       - name: Select an available iPhone simulator
+        timeout-minutes: 5
         run: |
           python3 - <<'SIM'
           import json, os, subprocess
@@ -279,14 +280,25 @@ jobs:
           assert candidates, "No available iPhone simulator"
           chosen=next((d for d in candidates if d["name"]=="iPhone 17 Pro"),candidates[-1])
           runtimes=json.loads(subprocess.check_output(["xcrun","simctl","list","runtimes","-j"]))["runtimes"]
-          version=next(r["version"] for r in runtimes if r["identifier"]==chosen["runtime"])
+          version=chosen["runtime"].split(".iOS-",1)[1].replace("-",".")
+          build=subprocess.check_output(["xcodebuild","-version"]).decode().splitlines()[-1].split()[-1]
           with open(os.environ["GITHUB_ENV"],"a") as f:
+              f.write("PIRU_XCODE_BUILD="+build+"\n")
               f.write("SIM_NAME="+chosen["name"]+"\n")
               f.write("SIM_OS="+version+"\n")
               f.write("PIRU_VALIDATION_UDID="+chosen["udid"]+"\n")
               f.write("PIRU_VALIDATION_DESTINATION=platform=iOS Simulator,id="+chosen["udid"]+"\n")
           print(chosen["name"],chosen["udid"])
           SIM
+          source "$GITHUB_ENV"
+          xcrun simctl boot "$PIRU_VALIDATION_UDID" >/dev/null 2>&1 || true
+          xcrun simctl bootstatus "$PIRU_VALIDATION_UDID" -b
+      - name: Restore the exact-source native build
+        id: native_cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ runner.temp }}/DerivedData
+          key: alcohol-native-468add25612dfc481d5ffe1f95ab33f5ce9b2f7c-${{ runner.arch }}-${{ env.PIRU_XCODE_BUILD }}
       - name: Build SubstanceCollector (SPM)
         run: swift build --package-path pipeline/fetch/collector
       # Requires a runner Xcode with the iOS 26 SDK + an iPhone 17 Pro simulator.
@@ -305,6 +317,12 @@ jobs:
             || { grep -E "(error|fatal error): " "$RUNNER_TEMP/build.log" | sort -u | head -60; exit 1; }
       # A test over its allowance fails on its own and the run continues; the
       # step limit catches a run in which nothing starts at all.
+      - name: Cache the successful native build
+        if: steps.native_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ runner.temp }}/DerivedData
+          key: alcohol-native-468add25612dfc481d5ffe1f95ab33f5ce9b2f7c-${{ runner.arch }}-${{ env.PIRU_XCODE_BUILD }}
       - name: Test the app with the repository's bounded runner
         timeout-minutes: 15
         run: |
