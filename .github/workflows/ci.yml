@@ -295,7 +295,16 @@ jobs:
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: ${{ runner.temp }}/DerivedData
-          key: alcohol-native-b8cb354f3c3eca959ed5ece67ee7b051f766175a-${{ runner.arch }}-${{ env.PIRU_XCODE_BUILD }}
+          key: alcohol-native-51e22230ed033db444b8d40ebf2a43cbc3ef41d0-${{ runner.arch }}-${{ env.PIRU_XCODE_BUILD }}
+      - name: Cache Swift packages
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            pipeline/fetch/collector/.build
+            ${{ runner.temp }}/SourcePackages
+          key: swift-spm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pipeline/fetch/collector/Package.swift', 'Piru.xcodeproj/project.pbxproj') }}
+          restore-keys: |
+            swift-spm-${{ runner.os }}-${{ runner.arch }}-
       - name: Build SubstanceCollector (SPM)
         run: swift build --package-path pipeline/fetch/collector
       # Requires a runner Xcode with the iOS 26 SDK + an iPhone 17 Pro simulator.
@@ -310,6 +319,7 @@ jobs:
           xcodebuild -scheme Piru \
             -destination "$PIRU_VALIDATION_DESTINATION" \
             -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            -clonedSourcePackagesDirPath "$RUNNER_TEMP/SourcePackages" \
             COMPILER_INDEX_STORE_ENABLE=NO build-for-testing 2>&1 | tee "$RUNNER_TEMP/build.log" | tail -20 \
             || { grep -E "(error|fatal error): " "$RUNNER_TEMP/build.log" | sort -u | head -60; exit 1; }
       # A test over its allowance fails on its own and the run continues; the
@@ -320,7 +330,7 @@ jobs:
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: ${{ runner.temp }}/DerivedData
-          key: alcohol-native-b8cb354f3c3eca959ed5ece67ee7b051f766175a-${{ runner.arch }}-${{ env.PIRU_XCODE_BUILD }}
+          key: alcohol-native-51e22230ed033db444b8d40ebf2a43cbc3ef41d0-${{ runner.arch }}-${{ env.PIRU_XCODE_BUILD }}
       - name: Boot the simulator after compilation
         timeout-minutes: 15
         run: |
