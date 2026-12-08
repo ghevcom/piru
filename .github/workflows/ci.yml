@@ -256,7 +256,7 @@ jobs:
 
   swift-build:
     name: Swift (build + test)
-    runs-on: macos-15-intel
+    runs-on: macos-26-intel
     # Every limit here turns a hang into a failure. A run that wedges (the test
     # host never pairs with testmanagerd) prints nothing and would otherwise sit
     # until GitHub's 6-hour default.
@@ -287,7 +287,7 @@ jobs:
               f.write("SIM_OS="+version+"\n")
               f.write("PIRU_VALIDATION_UDID="+chosen["udid"]+"\n")
               f.write("PIRU_VALIDATION_DESTINATION=platform=iOS Simulator,id="+chosen["udid"]+"\n")
-          print(chosen["name"],chosen["udid"])
+          print(chosen["name"],chosen["runtime"],build,chosen["udid"])
           SIM
       - name: Restore the exact-source native build
         continue-on-error: true
@@ -316,7 +316,7 @@ jobs:
           set -o pipefail
           # The tail keeps the log short; on failure the compiler errors it cut
           # are printed from the full log.
-          xcodebuild -scheme Piru \
+          xcodebuild -jobs 2 -scheme Piru \
             -destination "$PIRU_VALIDATION_DESTINATION" \
             -derivedDataPath "$RUNNER_TEMP/DerivedData" \
             -clonedSourcePackagesDirPath "$RUNNER_TEMP/SourcePackages" \
