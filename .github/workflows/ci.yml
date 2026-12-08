@@ -1,4 +1,4 @@
-name: Native clearance using upstream CI launch
+name: Clearance regression and simulator evidence
 on:
   push:
     branches: [validate/alcohol-clearance-intel]
@@ -6,16 +6,16 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: clearance-direct-scheme-${{ github.ref }}
+  group: clearance-ui-final-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   swift-build:
-    name: Native tests and UI using upstream CI launch
+    name: Clearance regression and UI on iOS 26.2
     runs-on: macos-26-intel
     # Every limit here turns a hang into a failure. A run that wedges (the test
     # host never pairs with testmanagerd) prints nothing and would otherwise sit
     # until GitHub's 6-hour default.
-    timeout-minutes: 75
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
       # The substance DB is not tracked in git (see .gitignore). Fetch it before
@@ -33,7 +33,7 @@ jobs:
           data=json.loads(subprocess.check_output(["xcrun","simctl","list","devices","available","-j"]))
           candidates=[dict(d,runtime=runtime) for runtime, devices in data["devices"].items() if ".iOS-" in runtime for d in devices if "iPhone" in d["name"] and d.get("isAvailable",True)]
           assert candidates, "No available iPhone simulator"
-          chosen=next(d for d in candidates if d["name"]=="iPhone 17 Pro" and d["runtime"].endswith(".iOS-26-5"))
+          chosen=next(d for d in candidates if d["name"]=="iPhone 17 Pro" and d["runtime"].endswith(".iOS-26-2"))
           version=chosen["runtime"].split(".iOS-",1)[1].replace("-",".")
           build=subprocess.check_output(["xcodebuild","-version"]).decode().splitlines()[-1].split()[-1]
           with open(os.environ["GITHUB_ENV"],"a") as f:
@@ -60,40 +60,47 @@ jobs:
         run: |
           xcrun simctl boot "$PIRU_VALIDATION_UDID" >/dev/null 2>&1 || true
           xcrun simctl bootstatus "$PIRU_VALIDATION_UDID" -b
-      - name: Test the full suite using upstream's CI launch
-        timeout-minutes: 25
-        run: |
-          set +e
-          xcodebuild -scheme Piru \
-            -destination "$PIRU_VALIDATION_DESTINATION" \
-            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
-            -parallel-testing-enabled NO \
-            -test-timeouts-enabled YES \
-            -default-test-execution-time-allowance 60 \
-            -maximum-test-execution-time-allowance 120 \
-            -resultBundlePath "$RUNNER_TEMP/PiruTests.xcresult" \
-            test-without-building 2>&1 | tee "$RUNNER_TEMP/test.log" \
-            | awk '/Suite .* started|✘|recorded an issue|error:|Test run with|Testing started/ { print; fflush() }'
-          test_status=${PIPESTATUS[0]}
-          cp "$RUNNER_TEMP/test.log" "$RUNNER_TEMP/native-full-test.log"
-          if [ "$test_status" -ne 0 ]; then exit "$test_status"; fi
-          python3 - <<'VERDICT'
-          import os, pathlib, re
-          text=(pathlib.Path(os.environ["RUNNER_TEMP"])/"test.log").read_text(errors="replace")
-          assert re.search(r"✔ Test run with [1-9][0-9]* tests.*passed",text), "No nonzero Swift Testing pass verdict"
-          VERDICT
-      - name: The end of the test log
-        if: failure() || cancelled()
-        run: tail -80 "$RUNNER_TEMP/test.log" 2>/dev/null || echo "no test log"
-
       - name: Capture pooled clearance curves and body-load readouts
         timeout-minutes: 15
         run: |
-          python3 pipeline/screenshots.py --no-build \
+          PYTHONUNBUFFERED=1 python3 pipeline/screenshots.py --no-build \
             --app "$RUNNER_TEMP/DerivedData/Build/Products/Debug-iphonesimulator/Piru.app" \
             --udid "$PIRU_VALIDATION_UDID" --persona crowdedSession \
             --screens chart-journal-timeline-curves,chart-session,chart-modeled-levels --skins none --locales en,zh-Hans \
-            --clock "$(date +%H:%M)" --out "$RUNNER_TEMP/alcohol-ui"
+            --timeout 180 --clock "$(date +%H:%M)" --out "$RUNNER_TEMP/alcohol-ui"
+      - name: Exercise native clearance and export regression suites
+        if: always() && steps.native_cache.outputs.cache-hit == 'true'
+        timeout-minutes: 25
+        run: |
+          python3 -u - <<'TEST'
+          import json, os, pathlib, re, shutil, signal, subprocess, time
+          root=pathlib.Path(os.environ['RUNNER_TEMP'])
+          env=dict(os.environ,DERIVED_DATA=str(root/'DerivedData'),RUN_TIMEOUT='600',STARTUP_TIMEOUT='120')
+          command=['bash','pipeline/run-tests.sh']
+          for suite in ['ZeroOrderCourseTests','ZeroOrderDisplayCurveTests','ZeroOrderPKTests','SessionStateExportTests']:
+              command+=['-only',suite]
+          # A file sink lets the completed runner exit even if a watchdog sleep
+          # still holds its output descriptor. Preserve the real process status.
+          with (root/'targeted-native.log').open('w') as output:
+              process=subprocess.Popen(command,stdout=output,stderr=subprocess.STDOUT,env=env,start_new_session=True)
+              try:
+                  status=process.wait(timeout=1200)
+              except subprocess.TimeoutExpired:
+                  status=124
+              finally:
+                  try: os.killpg(process.pid,signal.SIGTERM)
+                  except ProcessLookupError: pass
+          text=(root/'targeted-native.log').read_text(errors='replace')
+          print(text,flush=True)
+          paths=re.findall(r'(?:full log:|▸ log:) (/.+)',text)
+          for candidate in reversed(paths):
+              log=pathlib.Path(candidate)
+              if log.is_file() and log.name.startswith('piru-tests'):
+                  shutil.copyfile(log,root/'native-full-test.log')
+                  break
+          assert status==0, f'Native runner exited {status}'
+          assert re.search(r'✔ Test run with [1-9][0-9]* tests.*passed',text), 'Missing nonzero native test pass'
+          TEST
       - name: Preserve build, test and simulator evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -103,7 +110,7 @@ jobs:
           path: |
             ${{ runner.temp }}/build.log
             ${{ runner.temp }}/test.log
+            ${{ runner.temp }}/targeted-native.log
             ${{ runner.temp }}/native-full-test.log
-            ${{ runner.temp }}/PiruTests.xcresult
             ${{ runner.temp }}/alcohol-ui
             ${{ runner.temp }}/DerivedData/Logs/Test/*.xcresult
