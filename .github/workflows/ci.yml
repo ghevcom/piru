@@ -2,8 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [validate/alcohol-clearance-intel]
   pull_request:
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -214,7 +215,7 @@ jobs:
 
   swift-lint:
     name: Swift (format + lint)
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     timeout-minutes: 10
     # Pinned release binaries, never `brew install`: brew serves whichever
     # version is current that day, and each SwiftFormat release turns on new
@@ -255,11 +256,11 @@ jobs:
 
   swift-build:
     name: Swift (build + test)
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     # Every limit here turns a hang into a failure. A run that wedges (the test
     # host never pairs with testmanagerd) prints nothing and would otherwise sit
     # until GitHub's 6-hour default.
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v5
       # The substance DB is not tracked in git (see .gitignore). Fetch it before
@@ -269,8 +270,34 @@ jobs:
         run: pipeline/fetch-db.sh
       - name: Select latest Xcode
         run: sudo xcode-select -s "$(ls -d /Applications/Xcode*.app | sort -V | tail -1)"
+      - name: Select an available iPhone simulator
+        timeout-minutes: 5
+        run: |
+          python3 - <<'SIM'
+          import json, os, subprocess
+          data=json.loads(subprocess.check_output(["xcrun","simctl","list","devices","available","-j"]))
+          candidates=[dict(d,runtime=runtime) for runtime, devices in data["devices"].items() if ".iOS-" in runtime for d in devices if "iPhone" in d["name"] and d.get("isAvailable",True)]
+          assert candidates, "No available iPhone simulator"
+          chosen=max([d for d in candidates if d["name"]=="iPhone 17 Pro"] or candidates, key=lambda d:tuple(map(int,d["runtime"].split(".iOS-",1)[1].split("-"))))
+          version=chosen["runtime"].split(".iOS-",1)[1].replace("-",".")
+          build=subprocess.check_output(["xcodebuild","-version"]).decode().splitlines()[-1].split()[-1]
+          with open(os.environ["GITHUB_ENV"],"a") as f:
+              f.write("PIRU_XCODE_BUILD="+build+"\n")
+              f.write("SIM_NAME="+chosen["name"]+"\n")
+              f.write("SIM_OS="+version+"\n")
+              f.write("PIRU_VALIDATION_UDID="+chosen["udid"]+"\n")
+              f.write("PIRU_VALIDATION_DESTINATION=platform=iOS Simulator,id="+chosen["udid"]+"\n")
+          print(chosen["name"],chosen["udid"])
+          SIM
+      - name: Restore the exact-source native build
+        continue-on-error: true
+        id: native_cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ runner.temp }}/DerivedData
+          key: alcohol-native-51e22230ed033db444b8d40ebf2a43cbc3ef41d0-${{ runner.arch }}-${{ env.PIRU_XCODE_BUILD }}
       - name: Cache Swift packages
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: |
             pipeline/fetch/collector/.build
@@ -284,47 +311,75 @@ jobs:
       # `pipefail`: without it the step's status is `tail`'s, and a failing
       # test run reads green.
       - name: Build the app for testing
-        timeout-minutes: 30
+        timeout-minutes: 45
         run: |
           set -o pipefail
           # The tail keeps the log short; on failure the compiler errors it cut
           # are printed from the full log.
           xcodebuild -scheme Piru \
-            -destination 'platform=iOS Simulator,name=iPhone 17 Pro' \
+            -destination "$PIRU_VALIDATION_DESTINATION" \
             -derivedDataPath "$RUNNER_TEMP/DerivedData" \
             -clonedSourcePackagesDirPath "$RUNNER_TEMP/SourcePackages" \
-            build-for-testing 2>&1 | tee "$RUNNER_TEMP/build.log" | tail -20 \
+            COMPILER_INDEX_STORE_ENABLE=NO build-for-testing 2>&1 | tee "$RUNNER_TEMP/build.log" | tail -20 \
             || { grep -E "(error|fatal error): " "$RUNNER_TEMP/build.log" | sort -u | head -60; exit 1; }
-      # A test over its allowance fails on its own and the run continues.
-      # The step limit catches a run in which nothing starts at all.
-      # Use the destination directly. Xcode's parallel simulator runner has
-      # hit both the 60-second test allowance and the step limit on hosted CI.
-      - name: Test the app
-        timeout-minutes: 25
+      # A test over its allowance fails on its own and the run continues; the
+      # step limit catches a run in which nothing starts at all.
+      - name: Cache the successful native build
+        continue-on-error: true
+        if: steps.native_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ runner.temp }}/DerivedData
+          key: alcohol-native-51e22230ed033db444b8d40ebf2a43cbc3ef41d0-${{ runner.arch }}-${{ env.PIRU_XCODE_BUILD }}
+      - name: Boot the simulator after compilation
+        timeout-minutes: 15
         run: |
-          set -o pipefail
-          # Suites, failures and the verdict are printed as they happen, so a run
-          # that is cut off shows how far it got.
-          xcodebuild -scheme Piru \
-            -destination 'platform=iOS Simulator,name=iPhone 17 Pro' \
-            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
-            -parallel-testing-enabled NO \
-            -test-timeouts-enabled YES \
-            -default-test-execution-time-allowance 60 \
-            -maximum-test-execution-time-allowance 120 \
-            -resultBundlePath "$RUNNER_TEMP/PiruTests.xcresult" \
-            test-without-building 2>&1 | tee "$RUNNER_TEMP/test.log" \
-            | awk '/Suite .* started|✘|recorded an issue|error:|Test run with|Testing started/ { print; fflush() }'
+          xcrun simctl boot "$PIRU_VALIDATION_UDID" >/dev/null 2>&1 || true
+          xcrun simctl bootstatus "$PIRU_VALIDATION_UDID" -b
+      - name: Test the app with the repository's bounded runner
+        timeout-minutes: 15
+        run: |
+          set +e
+          DERIVED_DATA="$RUNNER_TEMP/DerivedData" RUN_TIMEOUT=600 STARTUP_TIMEOUT=120 \
+            pipeline/run-tests.sh 2>&1 | tee "$RUNNER_TEMP/test.log"
+          test_status=${PIPESTATUS[0]}
+          python3 - <<'LOG'
+          import os, pathlib, re, shutil
+          root=pathlib.Path(os.environ["RUNNER_TEMP"])
+          text=(root/"test.log").read_text(errors="replace")
+          paths=re.findall(r"(?:full log:|▸ log:) (/.+)",text)
+          if paths:
+              log=pathlib.Path(paths[-1])
+              if log.is_file() and log.name.startswith("piru-tests"):
+                  shutil.copyfile(log,root/"native-full-test.log")
+          LOG
+          if [ "$test_status" -ne 0 ]; then exit "$test_status"; fi
+          python3 - <<'VERDICT'
+          import os, pathlib, re
+          text=(pathlib.Path(os.environ["RUNNER_TEMP"])/"test.log").read_text(errors="replace")
+          assert re.search(r"✔ Test run with [1-9][0-9]* tests.*passed",text), "No nonzero Swift Testing pass verdict"
+          VERDICT
       - name: The end of the test log
         if: failure() || cancelled()
         run: tail -80 "$RUNNER_TEMP/test.log" 2>/dev/null || echo "no test log"
-      - name: Upload Swift test diagnostics
-        if: failure() || cancelled()
-        uses: actions/upload-artifact@v4
+
+      - name: Capture pooled clearance curves and body-load readouts
+        timeout-minutes: 15
+        run: |
+          python3 pipeline/screenshots.py --no-build \
+            --app "$RUNNER_TEMP/DerivedData/Build/Products/Debug-iphonesimulator/Piru.app" \
+            --udid "$PIRU_VALIDATION_UDID" --persona crowdedSession \
+            --screens chart-journal-timeline-curves,chart-session,chart-modeled-levels --skins none --locales en,zh-Hans \
+            --clock "$(date +%H:%M)" --out "$RUNNER_TEMP/alcohol-ui"
+      - name: Preserve build, test and simulator evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: swift-test-diagnostics
+          name: alcohol-native-validation
+          retention-days: 14
           path: |
+            ${{ runner.temp }}/build.log
             ${{ runner.temp }}/test.log
-            ${{ runner.temp }}/PiruTests.xcresult
-          if-no-files-found: ignore
-          retention-days: 7
+            ${{ runner.temp }}/native-full-test.log
+            ${{ runner.temp }}/alcohol-ui
+            ${{ runner.temp }}/DerivedData/Logs/Test/*.xcresult
