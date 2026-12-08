@@ -1,4 +1,4 @@
-name: Native clearance on iOS 26.2
+name: Native clearance using upstream CI launch
 on:
   push:
     branches: [validate/alcohol-clearance-intel]
@@ -6,16 +6,16 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: clearance-runtime-26-2-${{ github.ref }}
+  group: clearance-direct-scheme-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   swift-build:
-    name: Native tests and UI on iOS 26.2
+    name: Native tests and UI using upstream CI launch
     runs-on: macos-26-intel
     # Every limit here turns a hang into a failure. A run that wedges (the test
     # host never pairs with testmanagerd) prints nothing and would otherwise sit
     # until GitHub's 6-hour default.
-    timeout-minutes: 45
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v5
       # The substance DB is not tracked in git (see .gitignore). Fetch it before
@@ -33,7 +33,7 @@ jobs:
           data=json.loads(subprocess.check_output(["xcrun","simctl","list","devices","available","-j"]))
           candidates=[dict(d,runtime=runtime) for runtime, devices in data["devices"].items() if ".iOS-" in runtime for d in devices if "iPhone" in d["name"] and d.get("isAvailable",True)]
           assert candidates, "No available iPhone simulator"
-          chosen=next(d for d in candidates if d["name"]=="iPhone 17 Pro" and d["runtime"].endswith(".iOS-26-2"))
+          chosen=next(d for d in candidates if d["name"]=="iPhone 17 Pro" and d["runtime"].endswith(".iOS-26-5"))
           version=chosen["runtime"].split(".iOS-",1)[1].replace("-",".")
           build=subprocess.check_output(["xcodebuild","-version"]).decode().splitlines()[-1].split()[-1]
           with open(os.environ["GITHUB_ENV"],"a") as f:
@@ -60,23 +60,22 @@ jobs:
         run: |
           xcrun simctl boot "$PIRU_VALIDATION_UDID" >/dev/null 2>&1 || true
           xcrun simctl bootstatus "$PIRU_VALIDATION_UDID" -b
-      - name: Test the app with the repository's bounded runner
-        timeout-minutes: 15
+      - name: Test the full suite using upstream's CI launch
+        timeout-minutes: 25
         run: |
           set +e
-          DERIVED_DATA="$RUNNER_TEMP/DerivedData" RUN_TIMEOUT=600 STARTUP_TIMEOUT=120 \
-            pipeline/run-tests.sh 2>&1 | tee "$RUNNER_TEMP/test.log"
+          xcodebuild -scheme Piru \
+            -destination "$PIRU_VALIDATION_DESTINATION" \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            -parallel-testing-enabled NO \
+            -test-timeouts-enabled YES \
+            -default-test-execution-time-allowance 60 \
+            -maximum-test-execution-time-allowance 120 \
+            -resultBundlePath "$RUNNER_TEMP/PiruTests.xcresult" \
+            test-without-building 2>&1 | tee "$RUNNER_TEMP/test.log" \
+            | awk '/Suite .* started|✘|recorded an issue|error:|Test run with|Testing started/ { print; fflush() }'
           test_status=${PIPESTATUS[0]}
-          python3 - <<'LOG'
-          import os, pathlib, re, shutil
-          root=pathlib.Path(os.environ["RUNNER_TEMP"])
-          text=(root/"test.log").read_text(errors="replace")
-          paths=re.findall(r"(?:full log:|▸ log:) (/.+)",text)
-          if paths:
-              log=pathlib.Path(paths[-1])
-              if log.is_file() and log.name.startswith("piru-tests"):
-                  shutil.copyfile(log,root/"native-full-test.log")
-          LOG
+          cp "$RUNNER_TEMP/test.log" "$RUNNER_TEMP/native-full-test.log"
           if [ "$test_status" -ne 0 ]; then exit "$test_status"; fi
           python3 - <<'VERDICT'
           import os, pathlib, re
@@ -105,5 +104,6 @@ jobs:
             ${{ runner.temp }}/build.log
             ${{ runner.temp }}/test.log
             ${{ runner.temp }}/native-full-test.log
+            ${{ runner.temp }}/PiruTests.xcresult
             ${{ runner.temp }}/alcohol-ui
             ${{ runner.temp }}/DerivedData/Logs/Test/*.xcresult
